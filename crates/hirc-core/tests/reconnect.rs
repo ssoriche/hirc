@@ -99,6 +99,8 @@ struct T {
     ping: Option<u64>,
     /// Why each connection went down, as hirc said.
     drops: Vec<String>,
+    /// `reconnect_joins` for the next hirc.
+    reconnect_joins: bool,
 }
 
 impl T {
@@ -141,13 +143,16 @@ impl T {
             sentinels: 0,
             ping: None,
             drops: Vec::new(),
+            reconnect_joins: false,
         }
     }
 
     /// Starts hirc (a fresh one: nothing shown yet).
     fn spawn_hirc(&mut self, page: Option<usize>, cache: Option<PathBuf>) {
         let channels: Vec<&str> = self.channels.iter().map(String::as_str).collect();
-        let (tx, rx, flush) = hirc_core::conn::spawn(config(self.proxy.port, &channels, page, self.ping), cache);
+        let mut config = config(self.proxy.port, &channels, page, self.ping);
+        config.servers.values_mut().for_each(|s| s.reconnect_joins = self.reconnect_joins);
+        let (tx, rx, flush) = hirc_core::conn::spawn(config, cache);
         self.tx = tx;
         self.rx = rx;
         self.flush = Some(flush);
@@ -673,4 +678,39 @@ async fn a_silent_link_is_given_up_on_and_the_gap_filled() {
     t.restore().await;
     t.settle(&["#test"]).await;
     assert_eq!(t.connects, 2, "one reconnect, with no /reconnect");
+}
+
+/// carol joins and leaves #test while hirc is away: the join, part and
+/// quit lines #test ends up with, after the reconnect.
+async fn comings_and_goings(reconnect_joins: bool) -> Vec<String> {
+    let mut t = T::prepare(&["#test"], false).await;
+    t.reconnect_joins = reconnect_joins;
+    t.spawn_hirc(None, None);
+    t.ready().await;
+    t.say("#test", "before").await;
+    t.all_seen().await;
+    t.lose_link().await;
+    let mut carol = Raw::connect(t.ergo.plain_port, "carol").await;
+    carol.send("JOIN #test").await;
+    carol.expect("JOIN").await;
+    t.say("#test", "away").await;
+    carol.send("PART #test :bye").await;
+    carol.expect("PART").await;
+    t.restore().await;
+    t.settle(&["#test"]).await;
+    assert_eq!(t.connects, 2, "one reconnect");
+    let b = t.store.buffer_ix(0, &Target::Channel("#test".into()));
+    t.store.networks[0].buffers[b].lines.iter().filter(|l| matches!(l.kind, LineKind::Join | LineKind::Part | LineKind::Quit)).map(|l| l.text.clone()).collect()
+}
+
+// 10. A reconnect's comings and goings stay out of the channel, unless
+// `reconnect_joins` asks for them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reconnect_brings_no_joins_or_parts() {
+    assert_eq!(comings_and_goings(false).await, ["alice joined"]);
+    let shown = comings_and_goings(true).await;
+    for want in ["carol joined", "carol left (bye)"] {
+        assert!(shown.iter().any(|l| l == want), "{want} in {shown:?}");
+    }
+    assert_eq!(shown.iter().filter(|l| *l == "alice joined").count(), 2, "{shown:?}");
 }

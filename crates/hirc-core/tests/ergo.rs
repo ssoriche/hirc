@@ -297,7 +297,10 @@ async fn replayed_joins_parts_and_nicks_are_event_lines() {
     ctx.send(Command::Say { network: "test".into(), target: "#test".into(), text: "one\ntwo".into() }).unwrap();
     bob.expect("PRIVMSG #test").await;
 
-    let (_tx, mut rx) = net(alice(&ergo, "printf hunter22"));
+    // The latest page leaves joins and parts out unless asked for them.
+    let mut config = alice(&ergo, "printf hunter22");
+    config.servers.values_mut().for_each(|s| s.reconnect_joins = true);
+    let (_tx, mut rx) = net(config);
     let mut before = Vec::new();
     let (lines, _) = next_matching(&mut rx, |e| {
         before.push(e.clone());
