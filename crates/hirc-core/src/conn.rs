@@ -451,6 +451,7 @@ fn session_config(s: &Server) -> Result<SessionConfig, ConfigError> {
         chathistory: s.chathistory,
         history_page: s.history_page_size,
         cert: None,
+        reconnect_joins: s.reconnect_joins,
     })
 }
 
@@ -583,7 +584,7 @@ async fn connect_once(
     let mut cfg = cfg;
     cfg.cert = presented.as_ref().map(|c| PresentedCert { path: c.path.clone(), fingerprint: c.fingerprint.clone() });
     cfg.channels = merge_channels(&cfg.channels, &carry.rejoin);
-    let mut session = Session::new(name, cfg).with_book(std::mem::take(&mut carry.book));
+    let mut session = Session::new(name, cfg).with_book(std::mem::take(&mut carry.book)).rejoining(&carry.rejoin);
     if carry.cache.is_some() {
         session = session.keeping();
     }

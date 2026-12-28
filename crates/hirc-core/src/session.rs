@@ -95,6 +95,10 @@ pub struct SessionConfig {
     pub self_replays: bool,
     /// Presented on this connection (TLS only).
     pub cert: Option<PresentedCert>,
+    /// Show the joins, parts and quits a reconnect brings: our own rejoin
+    /// of each channel, and those in the history that fills the gap
+    /// (`reconnect_joins`). Off, they are left out.
+    pub reconnect_joins: bool,
 }
 
 impl std::fmt::Debug for SaslPlain {
@@ -119,6 +123,7 @@ impl std::fmt::Debug for SessionConfig {
             .field("history_page", &self.history_page)
             .field("self_replays", &self.self_replays)
             .field("cert", &self.cert)
+            .field("reconnect_joins", &self.reconnect_joins)
             .finish()
     }
 }
@@ -239,6 +244,9 @@ pub struct Session {
     /// WHOIS asked and not yet ended, by nick (lowercase): the window its
     /// replies show in.
     whois: HashMap<String, Target>,
+    /// Channels (lowercase) we were in when a connection ended and haven't
+    /// rejoined since: our JOIN back into one is a reconnect's, not news.
+    rejoining: HashSet<String>,
 }
 
 /// The live end of a target, as the cache holds it.
@@ -458,6 +466,7 @@ impl Session {
             playing: None,
             alike: HashMap::new(),
             whois: HashMap::new(),
+            rejoining: HashSet::new(),
         }
     }
 
@@ -486,6 +495,13 @@ impl Session {
     /// Start from what earlier connections (or the cache) hold.
     pub fn with_book(mut self, book: Book) -> Session {
         self.book = book;
+        self
+    }
+
+    /// Channels we were in on an earlier connection: joining one again is
+    /// a reconnect's rejoin, shown only with `reconnect_joins`.
+    pub fn rejoining<'a>(mut self, channels: impl IntoIterator<Item = &'a String>) -> Session {
+        self.rejoining.extend(channels.into_iter().map(|c| c.to_ascii_lowercase()));
         self
     }
 
@@ -597,6 +613,9 @@ impl Session {
         self.reg = Reg::CapLs;
         self.caps.reset();
         self.isupport = Isupport::default();
+        // A session used for another connection (`conn` makes a new one,
+        // given `rejoining`): kept across connections that end first.
+        self.rejoining.extend(self.members.keys().cloned());
         self.members.clear();
         self.members_changed.clear();
         self.nick = self.cfg.nickname.clone();
@@ -1373,7 +1392,7 @@ impl Session {
     /// but never kept, and the tail is left alone: its lines' live copies
     /// were kept under the server's msgids, so under made-up ids they
     /// would be kept twice.
-    fn finish_playback(&mut self, target: &str, lines: Vec<Line>, out: &mut Vec<Output>) {
+    fn finish_playback(&mut self, target: &str, mut lines: Vec<Line>, out: &mut Vec<Output>) {
         let query = !self.isupport.is_channel(target);
         let unasked_service = query && services::is_service(target) && !self.book.get(target).is_some_and(|k| k.query);
         if target.is_empty() || lines.is_empty() || unasked_service {
@@ -1382,6 +1401,11 @@ impl Session {
         // Its newest waits for the end of the whole replay (`park`).
         if !self.park(target, query, &lines) {
             self.book.note(target, query, &lines);
+        }
+        // Held as far as the server goes, but not shown or kept.
+        self.quiet_catch_up(&mut lines);
+        if lines.is_empty() {
+            return;
         }
         if self.bouncer_replay() {
             let key = target.to_ascii_lowercase();
@@ -1399,6 +1423,16 @@ impl Session {
             }
         }
         out.push(self.history_event(target, lines, false));
+    }
+
+    /// History that catches up on a gap (a page after what is held, the
+    /// latest page, a bouncer's replay) without its joins, parts and quits,
+    /// unless `reconnect_joins` asks for them: a reconnect's comings and
+    /// goings are noise. Scrolling back still shows them.
+    fn quiet_catch_up(&self, lines: &mut Vec<Line>) {
+        if !self.cfg.reconnect_joins {
+            lines.retain(|l| !matches!(l.kind, LineKind::Join | LineKind::Part | LineKind::Quit));
+        }
     }
 
     /// A name from a TARGETS answer that we may open a query for: a nick
@@ -1487,6 +1521,7 @@ impl Session {
         let partial = cut || over;
         let answered = self.answers(page.label.as_deref(), &page.target).and_then(|k| self.inflight.remove(&k).map(|i| (k, i)));
         let Some((key, Inflight { request, by_time, .. })) = answered else {
+            self.quiet_catch_up(&mut page.lines);
             self.widen_unsolicited(&page);
             self.keep_run(&page.target, &page.lines, Below::Breaks, Above::Breaks, false);
             if !page.lines.is_empty() {
@@ -1521,6 +1556,9 @@ impl Session {
             }
         }
         let fresh = page.items.saturating_sub(shown - page.lines.len());
+        if matches!(request.kind, Kind::After(_) | Kind::Latest) {
+            self.quiet_catch_up(&mut page.lines);
+        }
         // Only the end the request moves: a page before can tie in time
         // with the newest held, and must not pull it back. Cut off, a page
         // after still got the part next to what is held, and the latest
@@ -2048,6 +2086,7 @@ impl Session {
 
     fn on_join(&mut self, msg: &Message, now: DateTime<Utc>, out: &mut Vec<Output>) {
         let (Some(nick), Some(chan)) = (msg.nick().map(str::to_owned), msg.params.first().cloned()) else { return };
+        let rejoined = self.is_me(&nick) && self.rejoining.remove(&chan.to_ascii_lowercase());
         if self.is_me(&nick) {
             self.members.insert(chan.to_ascii_lowercase(), (chan.clone(), HashMap::new()));
             out.push(Output::Event(Event::Joined { network: self.network.clone(), channel: chan.clone() }));
@@ -2056,8 +2095,10 @@ impl Session {
         }
         self.add_member(&chan, &nick);
         let me = self.is_me(&nick);
-        let line = self.line(msg, now, LineKind::Join, Some(&nick), join_text(&nick), me);
-        out.push(self.stamped(msg, Target::Channel(chan.clone()), line));
+        if !rejoined || self.cfg.reconnect_joins {
+            let line = self.line(msg, now, LineKind::Join, Some(&nick), join_text(&nick), me);
+            out.push(self.stamped(msg, Target::Channel(chan.clone()), line));
+        }
         if me {
             if !self.history_on() && self.keep.is_some() && self.book.oldest(&chan).is_none() {
                 out.push(Output::CacheLatest(chan.clone()));
@@ -2069,6 +2110,7 @@ impl Session {
 
     fn left(&mut self, chan: &str, nick: &str, out: &mut Vec<Output>) {
         if self.is_me(nick) {
+            self.rejoining.remove(&chan.to_ascii_lowercase());
             self.members.remove(&chan.to_ascii_lowercase());
             self.members_changed.insert(chan.to_ascii_lowercase(), chan.to_owned());
             out.push(Output::Event(Event::Parted { network: self.network.clone(), channel: chan.to_owned() }));
@@ -2440,6 +2482,7 @@ pub(crate) mod tests {
             history_page: None,
             self_replays: false,
             cert: None,
+            reconnect_joins: false,
         }
     }
 
@@ -4640,9 +4683,96 @@ pub(crate) mod tests {
         assert_eq!(t, Target::Channel("#Test".into()));
     }
 
+    /// A reconnect of `registered`'s session: the next connection, registered.
+    fn reregister(s: &mut Session) {
+        s.start();
+        feed(s, &format!(":srv CAP * LS :{ECHO}"));
+        feed(s, &format!(":srv CAP alice ACK :{ECHO}"));
+        feed(s, ":srv 001 alice :hi");
+        feed(s, ":srv 005 alice CHANTYPES=# PREFIX=(ov)@+ :are supported");
+    }
+
+    #[test]
+    fn a_reconnect_rejoins_quietly_but_other_joins_show() {
+        let mut s = registered(ECHO);
+        assert_eq!(lines(&feed(&mut s, ":alice!a@h JOIN #test")).len(), 1, "the first join shows");
+        reregister(&mut s);
+        // A connection that ends before rejoining doesn't make it news.
+        reregister(&mut s);
+        let out = feed(&mut s, ":alice!a@h JOIN #test");
+        assert!(lines(&out).is_empty(), "{out:?}");
+        assert!(out.contains(&Output::Event(Event::Joined { network: "net".into(), channel: "#test".into() })), "{out:?}");
+        assert_eq!(lines(&feed(&mut s, ":alice!a@h JOIN #new")).len(), 1, "a channel we weren't in");
+        assert_eq!(lines(&feed(&mut s, ":bob!b@h JOIN #test")).len(), 1, "someone else's live join");
+        feed(&mut s, ":alice!a@h PART #test");
+        assert_eq!(lines(&feed(&mut s, ":alice!a@h JOIN #test")).len(), 1, "joined again by hand");
+    }
+
+    #[test]
+    fn reconnect_joins_shows_the_rejoin() {
+        let mut s = registered(ECHO);
+        s.cfg.reconnect_joins = true;
+        feed(&mut s, ":alice!a@h JOIN #test");
+        reregister(&mut s);
+        assert_eq!(lines(&feed(&mut s, ":alice!a@h JOIN #test")).len(), 1);
+    }
+
+    /// The latest page after our join, holding a join, a part, a quit and
+    /// a message: its texts, with `reconnect_joins` as given.
+    fn caught_up(reconnect_joins: bool) -> (Session, Vec<String>) {
+        let mut s = historied("draft/event-playback", 50, Book::default());
+        s.cfg.reconnect_joins = reconnect_joins;
+        let (_, label) = asked(&feed(&mut s, ":alice!a@h JOIN #test"));
+        feed(&mut s, &format!("@label={label} :srv BATCH +h chathistory #test"));
+        for e in [
+            "@batch=h;time=2026-10-22T10:00:00.000Z;msgid=c1 :erin!e@h JOIN #test",
+            "@batch=h;time=2026-10-22T10:00:01.000Z;msgid=c2 :bob!b@h PRIVMSG #test :still here",
+            "@batch=h;time=2026-10-22T10:00:02.000Z;msgid=c3 :erin!e@h PART #test :bye",
+            "@batch=h;time=2026-10-22T10:00:03.000Z;msgid=c4 :dan!d@h QUIT :gone",
+        ] {
+            feed(&mut s, e);
+        }
+        let got = histories(&feed(&mut s, ":srv BATCH -h"));
+        let texts = got.iter().flat_map(|(_, l, _)| l.iter().map(|l| l.text.clone())).collect();
+        (s, texts)
+    }
+
+    #[test]
+    fn catching_up_leaves_out_joins_parts_and_quits() {
+        let (_, texts) = caught_up(false);
+        assert_eq!(texts, ["still here"]);
+        let (_, texts) = caught_up(true);
+        assert_eq!(texts, ["erin joined", "still here", "erin left (bye)", "dan quit (gone)"]);
+    }
+
+    #[test]
+    fn scrolling_back_still_shows_joins() {
+        let (mut s, _) = caught_up(false);
+        let (wire, label) = asked(&older(&mut s, "#test"));
+        assert!(wire.starts_with("CHATHISTORY BEFORE #test"), "{wire}");
+        feed(&mut s, &format!("@label={label} :srv BATCH +o chathistory #test"));
+        feed(&mut s, "@batch=o;time=2026-10-22T09:00:00.000Z;msgid=o1 :erin!e@h JOIN #test");
+        feed(&mut s, "@batch=o;time=2026-10-22T09:00:01.000Z;msgid=o2 :erin!e@h PRIVMSG #test :hi");
+        let got = histories(&feed(&mut s, ":srv BATCH -o"));
+        assert_eq!(texts(&got[0].1), ["erin joined", "hi"]);
+    }
+
+    #[test]
+    fn a_bouncer_replay_leaves_out_joins_parts_and_quits() {
+        let (mut s, _) = zncd(Book::default());
+        feed(&mut s, OUR_JOIN);
+        feed(&mut s, ":znc.in BATCH +p znc.in/playback #test");
+        feed(&mut s, "@batch=p;time=2026-10-22T10:00:00.000Z :bob!b@h JOIN #test");
+        feed(&mut s, "@batch=p;time=2026-10-22T10:00:01.000Z :bob!b@h PRIVMSG #test :back");
+        feed(&mut s, "@batch=p;time=2026-10-22T10:00:02.000Z :bob!b@h QUIT :gone");
+        let got = histories(&feed(&mut s, ":znc.in BATCH -p"));
+        assert_eq!(texts(&got[0].1), ["back"]);
+    }
+
     #[test]
     fn replayed_events_read_as_live_ones_but_change_nothing() {
         let mut s = historied("draft/event-playback", 50, Book::default());
+        s.cfg.reconnect_joins = true;
         let (_, label) = asked(&feed(&mut s, ":alice!a@h JOIN #test"));
         feed(&mut s, ":srv 353 alice = #test :alice dan");
         feed(&mut s, &format!("@label={label} :srv BATCH +h chathistory #test"));
@@ -5077,6 +5207,7 @@ pub(crate) mod tests {
         .enumerate()
         {
             let (mut s, _) = zncd(Book::default());
+            s.cfg.reconnect_joins = true;
             feed(&mut s, OUR_JOIN);
             feed(&mut s, "@time=2026-10-22T10:00:00.000Z :bob!b@h JOIN #test");
             let time = format!("time=2026-10-22T10:01:0{i}.123Z");
@@ -5088,6 +5219,7 @@ pub(crate) mod tests {
             let again = histories(&feed(&mut s, ":znc.in BATCH -p"));
             assert!(matches!(again.as_slice(), [(_, l, _)] if l.is_empty()), "{said}: shown again: {again:?}");
             let (mut s, _) = zncd(Book::default());
+            s.cfg.reconnect_joins = true;
             feed(&mut s, OUR_JOIN);
             feed(&mut s, "@time=2026-10-22T10:00:00.000Z :bob!b@h JOIN #test");
             feed(&mut s, ":znc.in BATCH +p znc.in/playback #test");

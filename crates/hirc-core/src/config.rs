@@ -76,6 +76,10 @@ pub struct Server {
     /// Seconds to wait after that ping before the connection counts as
     /// lost and is retried (Halloy's key; hirc's default is 180).
     pub ping_timeout: Option<u64>,
+    /// Show the joins, parts and quits a reconnect brings (our own rejoin,
+    /// and those in the history that fills the gap). hirc's key; off by
+    /// default.
+    pub reconnect_joins: bool,
 }
 
 /// A `bouncer_client_id` IRCCloud can read back out of the password.
@@ -106,6 +110,7 @@ impl Default for Server {
             bouncer_client_id: None,
             ping_time: None,
             ping_timeout: None,
+            reconnect_joins: false,
         }
     }
 }

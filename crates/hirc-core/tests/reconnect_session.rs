@@ -105,6 +105,7 @@ impl Client {
             history_page: Some(20),
             self_replays: false,
             cert: None,
+            reconnect_joins: false,
         };
         let mut s = Session::new("net", cfg).with_book(book);
         if keep {
@@ -657,6 +658,7 @@ fn irccloud(store: Store, book: Book, clock: &str) -> Client {
         history_page: Some(20),
         self_replays: true,
         cert: None,
+        reconnect_joins: false,
     };
     let mut store = store;
     store.apply(Event::Status { network: "net".into(), status: ConnStatus::Connecting });
@@ -769,6 +771,7 @@ fn a_znc_playback_that_repeats_held_lines_adds_no_duplicate() {
             history_page: Some(20),
             self_replays: false,
             cert: None,
+            reconnect_joins: false,
         };
         let mut store = store;
         store.apply(Event::Status { network: "net".into(), status: ConnStatus::Connecting });
