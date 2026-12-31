@@ -23,6 +23,8 @@ pub enum Input {
     React(String),
     /// /reply: reply to that line with this text.
     Reply(String),
+    /// /version: which hirc this is (the app knows its version).
+    Version,
 }
 
 /// Every command `parse` knows (case-insensitive), for the input line to
@@ -52,6 +54,7 @@ pub const COMMANDS: &[&str] = &[
     "quit",
     "disconnect",
     "reconnect",
+    "version",
 ];
 
 /// The command a line starts with (`/me waves` is `me`), if it is one.
@@ -130,6 +133,7 @@ pub fn parse(input: &str, network: &str, target: Option<&str>) -> Result<Input, 
         "react" if !first.is_empty() => return Ok(Input::React(first.to_owned())),
         "reply" if !args.is_empty() => return Ok(Input::Reply(args.to_owned())),
         "react" => return Err("Usage: /react <emoji>".into()),
+        "version" => return Ok(Input::Version),
         "reply" => return Err("Usage: /reply <text>".into()),
         _ => {}
     }
@@ -237,6 +241,13 @@ mod tests {
         assert_eq!(p("/reply the usual"), Ok(Input::Reply("the usual".into())));
         assert!(p("/react").is_err());
         assert!(p("/reply").is_err());
+    }
+
+    #[test]
+    fn version_needs_no_network_or_window() {
+        assert_eq!(p("/version"), Ok(Input::Version));
+        assert_eq!(p("/VERSION"), Ok(Input::Version));
+        assert_eq!(parse("/version", "net", None), Ok(Input::Version), "in the server buffer too");
     }
 
     #[test]
