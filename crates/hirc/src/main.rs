@@ -2,6 +2,7 @@
 mod app;
 mod input;
 mod links;
+mod menus;
 mod metrics;
 mod scroll;
 #[cfg(feature = "snapshot")]
@@ -149,6 +150,7 @@ fn main() {
         input::bind_keys(cx);
         app::bind_keys(cx);
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+        menus::install(cx);
         let quitting = flush.clone();
         cx.on_action(move |_: &Quit, cx| quit(quitting.clone(), cx));
         // A quit that skips the Quit action (from the OS, say): gpui gives

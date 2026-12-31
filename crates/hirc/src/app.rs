@@ -1091,6 +1091,7 @@ impl HircApp {
                     let _ = self.commands.send(Command::Say { network: name, target: nick, text });
                 }
             }
+            Ok(Input::Version) => self.local_note(n, b, crate::menus::version_line()),
             Ok(Input::Window(WindowAction::Goto(number))) => self.goto_typed(number, cx),
             Ok(Input::Window(WindowAction::Move(number))) => self.move_window(number, cx),
             // `/reply text`: the marked line, else the newest someone else

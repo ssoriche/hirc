@@ -125,6 +125,7 @@ On servers with `message-tags` (Ergo, soju; not ZNC or IRCCloud's bouncer), and 
 | `/window N`, `/window move N` | Switch or move windows |
 | `/quit [reason]` (`/disconnect`) | Disconnect the current network |
 | `/reconnect` | Reconnect the current network |
+| `/version` | Which hirc this is (`hirc 0.5.0`); also **hirc → About hirc** in the menu bar |
 
 Start a line with `//` to send a message that begins with a slash.
 
