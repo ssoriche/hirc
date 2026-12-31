@@ -80,6 +80,10 @@ pub struct Server {
     /// and those in the history that fills the gap). hirc's key; off by
     /// default.
     pub reconnect_joins: bool,
+    /// Seconds a drop hirc is retrying is said only in the server buffer,
+    /// before it is said in the channels and queries too (hirc's key;
+    /// default 300, 0 says every drop everywhere at once).
+    pub drop_notice_after: Option<u64>,
 }
 
 /// A `bouncer_client_id` IRCCloud can read back out of the password.
@@ -111,6 +115,7 @@ impl Default for Server {
             ping_time: None,
             ping_timeout: None,
             reconnect_joins: false,
+            drop_notice_after: None,
         }
     }
 }

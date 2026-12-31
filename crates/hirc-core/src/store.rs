@@ -392,7 +392,28 @@ pub struct Network {
     pub multiline: Option<Limits>,
     /// The server takes client tags (`message-tags`) on this connection: reactions and replies can go.
     pub tags: bool,
+    /// How long a drop hirc is retrying stays out of the channels and
+    /// queries (`drop_notice_after`): a Mac asleep drops the connection at
+    /// every wake, and each would be a line in every window.
+    pub drop_notice: std::time::Duration,
+    /// A drop said only in the server buffer so far, for the windows we
+    /// were using then: said there too, at its own time, once the
+    /// connection has been down `drop_notice`.
+    pub unsaid_drop: Option<UnsaidDrop>,
 }
+
+/// A drop not yet said outside the server buffer (`Network::unsaid_drop`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnsaidDrop {
+    pub at: DateTime<Utc>,
+    pub kind: LineKind,
+    pub text: String,
+    /// The buffers it is for: the channels we were in, and the queries.
+    pub to: Vec<usize>,
+}
+
+/// `drop_notice_after`'s default.
+pub const DROP_NOTICE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 impl Network {
     /// Whole seconds until a dropped connection is retried, at `now`
@@ -526,6 +547,8 @@ impl Store {
             peers: HashMap::new(),
             multiline: None,
             tags: false,
+            drop_notice: DROP_NOTICE,
+            unsaid_drop: None,
         });
         self.networks.len() - 1
     }
@@ -578,6 +601,18 @@ impl Store {
         ix
     }
 
+    /// The network's unsaid drop, said in the windows it is for, at its
+    /// own time, once the connection has been down `drop_notice` by `now`.
+    fn say_drop_if_long(&mut self, network: usize, now: DateTime<Utc>) -> Vec<(usize, usize)> {
+        let net = &mut self.networks[network];
+        let long = net.unsaid_drop.as_ref().is_some_and(|d| (now - d.at).to_std().unwrap_or_default() >= net.drop_notice);
+        let Some(drop) = net.unsaid_drop.take_if(|_| long) else { return Vec::new() };
+        let clock = self.clock.replace(drop.at);
+        let at = drop.to.iter().map(|&b| (b, self.push_boundary(network, b, drop.kind, drop.text.clone()))).collect();
+        self.clock = clock;
+        at
+    }
+
     pub fn apply(&mut self, ev: Event) -> Applied {
         match ev {
             Event::Status { network, status } => {
@@ -585,19 +620,46 @@ impl Store {
                 if let ConnStatus::Connected { nick } = &status {
                     self.networks[n].nick = Some(nick.clone());
                 }
+                let now = self.clock.unwrap_or_else(Utc::now);
+                // A drop from before, down long enough by now to be said.
+                let mut at = self.say_drop_if_long(n, now);
                 // The server buffer is the network's own: its line leaves
                 // the name out (the header names it).
                 let said = status_line(&network, &status, false);
                 let said_here = status_line(&network, &status, true);
                 // Said where the user may be looking: the server buffer, every
                 // channel we were in and every query (irssi does the same).
-                let to: Vec<usize> = match said {
+                let mut to: Vec<usize> = match said {
                     Some(_) => {
                         let bufs = &self.networks[n].buffers;
                         (0..bufs.len()).filter(|&b| b == 0 || bufs[b].joined || matches!(bufs[b].target, Target::Query(_))).collect()
                     }
                     None => Vec::new(),
                 };
+                // A drop hirc is retrying: the server buffer now, the rest
+                // only if it lasts (the first drop of a run of retries).
+                // Anything else ends the run: back up, or down for good
+                // (which is said everywhere).
+                match (&status, &said) {
+                    (ConnStatus::Disconnected { .. }, Some((kind, text))) => {
+                        let net = &mut self.networks[n];
+                        if net.unsaid_drop.is_none() && !matches!(net.status, ConnStatus::Disconnected { .. } | ConnStatus::Connecting) {
+                            net.unsaid_drop = Some(UnsaidDrop { at: now, kind: *kind, text: text.clone(), to: to.split_off(1) });
+                        }
+                        to.truncate(1);
+                    }
+                    (ConnStatus::Connecting, _) => {}
+                    // Down for good after a drop not said yet: said where
+                    // the drop would have been.
+                    (_, Some(_)) => {
+                        if let Some(drop) = self.networks[n].unsaid_drop.take() {
+                            to.extend(drop.to);
+                            to.sort_unstable();
+                            to.dedup();
+                        }
+                    }
+                    _ => self.networks[n].unsaid_drop = None,
+                }
                 if matches!(status, ConnStatus::Connecting) || status.is_down() {
                     // The server forgets our channels with the connection,
                     // and what we saw of others is no longer news.
@@ -627,13 +689,12 @@ impl Store {
                 }
                 self.networks[n].status = status;
                 self.networks[n].since = Some(self.clock.unwrap_or_else(Utc::now));
-                match (said, said_here) {
-                    (Some((kind, text)), Some((_, here))) => Applied::Lines {
-                        network: n,
-                        at: to.into_iter().map(|b| (b, self.push_boundary(n, b, kind, if b == 0 { here.clone() } else { text.clone() }))).collect(),
-                    },
-                    _ => Applied::Changed,
+                if let (Some((kind, text)), Some((_, here))) = (said, said_here) {
+                    at.extend(to.into_iter().map(|b| (b, self.push_boundary(n, b, kind, if b == 0 { here.clone() } else { text.clone() }))));
                 }
+                // With no wait (`drop_notice_after = 0`), the drop just now.
+                at.extend(self.say_drop_if_long(n, now));
+                if at.is_empty() { Applied::Changed } else { Applied::Lines { network: n, at } }
             }
             Event::OwnNick { network, nick } => {
                 let n = self.network_ix(&network);
@@ -979,9 +1040,81 @@ mod tests {
         assert!(s.networks[0].buffers[1].members.is_empty());
     }
 
+    fn drop_event(reason: &str) -> Event {
+        Event::Status { network: "net".into(), status: ConnStatus::Disconnected { reason: reason.into(), retry: std::time::Duration::from_secs(2) } }
+    }
+
+    fn status(s: &mut Store, secs: i64, status: ConnStatus) -> Applied {
+        s.clock = Some(at(secs));
+        s.apply(Event::Status { network: "net".into(), status })
+    }
+
+    /// Connected, in #in, with a query open: buffers 0 (server), 1, 2.
+    fn using_two() -> Store {
+        let mut s = Store::new(["net".to_string()]);
+        status(&mut s, 0, ConnStatus::Connected { nick: "alice".into() });
+        s.apply(Event::Joined { network: "net".into(), channel: "#in".into() });
+        s.buffer_ix(0, &Target::Query("bob".into()));
+        s
+    }
+
+    #[test]
+    fn a_drop_hirc_gets_over_is_said_in_the_server_buffer_only() {
+        let mut s = using_two();
+        s.clock = Some(at(10));
+        assert_eq!(s.apply(drop_event("x")), Applied::Lines { network: 0, at: vec![(0, 0)] });
+        status(&mut s, 12, ConnStatus::Connecting);
+        status(&mut s, 13, ConnStatus::Connected { nick: "alice".into() });
+        // Down again a minute later, retried: the same.
+        s.clock = Some(at(70));
+        s.apply(drop_event("y"));
+        status(&mut s, 72, ConnStatus::Connecting);
+        status(&mut s, 75, ConnStatus::Connected { nick: "alice".into() });
+        assert_eq!(s.networks[0].buffers[0].lines.len(), 2);
+        assert!(s.networks[0].buffers[1..].iter().all(|b| b.lines.is_empty()));
+    }
+
+    #[test]
+    fn a_drop_that_lasts_is_said_everywhere_at_its_own_time() {
+        let mut s = using_two();
+        s.clock = Some(at(10));
+        s.apply(drop_event("x"));
+        // Retries that fail don't start it again, or say it early.
+        status(&mut s, 60, ConnStatus::Connecting);
+        s.clock = Some(at(61));
+        s.apply(drop_event("refused"));
+        assert!(s.networks[0].buffers[1..].iter().all(|b| b.lines.is_empty()));
+        // Five minutes after the drop, the next change says it.
+        let applied = status(&mut s, 10 + 300, ConnStatus::Connecting);
+        assert_eq!(applied, Applied::Lines { network: 0, at: vec![(1, 0), (2, 0)] });
+        for b in &s.networks[0].buffers[1..] {
+            let l = &b.lines[0];
+            assert_eq!((l.text.as_str(), l.time, l.boundary), ("Disconnected from net: x", at(10), true));
+        }
+        // Said once: the reconnect adds nothing.
+        status(&mut s, 400, ConnStatus::Connected { nick: "alice".into() });
+        assert!(s.networks[0].buffers[1..].iter().all(|b| b.lines.len() == 1));
+    }
+
+    #[test]
+    fn giving_up_or_quitting_is_said_everywhere_at_once() {
+        let mut s = using_two();
+        s.clock = Some(at(10));
+        s.apply(drop_event("x"));
+        status(&mut s, 20, ConnStatus::Failed { reason: "bad password".into() });
+        // Only the failure: the drop before it was short.
+        let texts: Vec<&str> = s.networks[0].buffers[1].lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["Could not connect to net: bad password"]);
+        let mut s = using_two();
+        status(&mut s, 20, ConnStatus::Offline);
+        assert_eq!(s.networks[0].buffers[2].lines[0].text, "Disconnected from net (you quit)");
+    }
+
     #[test]
     fn a_drop_is_said_in_every_buffer_we_were_using() {
         let mut s = Store::new(["net".to_string()]);
+        // `drop_notice_after = 0`: every drop, everywhere, at once.
+        s.networks[0].drop_notice = std::time::Duration::ZERO;
         s.apply(Event::Joined { network: "net".into(), channel: "#in".into() });
         s.apply(Event::Joined { network: "net".into(), channel: "#out".into() });
         s.apply(Event::Parted { network: "net".into(), channel: "#out".into() });
