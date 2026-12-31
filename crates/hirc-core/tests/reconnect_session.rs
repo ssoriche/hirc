@@ -994,6 +994,8 @@ fn live_line(line: Line) -> Event {
 fn a_drop_leaves_one_boundary_line_in_each_window_we_were_in() {
     let mut store = Store::new(["net".to_string()]);
     store.clock = Some(at("2026-10-22T10:30:00Z"));
+    // Every drop said in the windows at once (`drop_notice_after = 0`).
+    store.networks[0].drop_notice = Duration::ZERO;
     store.apply(Event::Status { network: "net".into(), status: ConnStatus::Connected { nick: "alice".into() } });
     store.apply(Event::Joined { network: "net".into(), channel: CHAN.into() });
     store.apply(Event::Joined { network: "net".into(), channel: "#other".into() });
@@ -1017,6 +1019,8 @@ fn a_drop_leaves_one_boundary_line_in_each_window_we_were_in() {
 fn gap_lines_land_around_the_boundary_by_time_and_none_is_lost_or_repeated() {
     let mut c = first_connection(50, &[l("m1", 0), l("m2", 1)]);
     c.store.clock = Some(at("2026-10-22T10:30:00Z"));
+    // The drop said in the channel at once (`drop_notice_after = 0`).
+    c.store.networks[0].drop_notice = Duration::ZERO;
     c.live(l("m3", 2));
     let (store, book) = c.drop_conn();
     assert_eq!(buffer(&store).lines.iter().filter(|l| l.boundary).count(), 1);

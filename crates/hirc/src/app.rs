@@ -52,6 +52,8 @@ pub struct Init {
     pub networks: Vec<String>,
     /// Each configured server with its `channels`, in config order (seeds the window list).
     pub servers: Vec<(String, Vec<String>)>,
+    /// Each server's `drop_notice_after`, where set.
+    pub drop_notices: Vec<(String, std::time::Duration)>,
     pub theme: Theme,
     pub font_family: Option<String>,
     pub font_size: f32,
@@ -209,6 +211,10 @@ impl HircApp {
     pub fn new(init: Init, window: &mut Window, cx: &mut Context<Self>) -> HircApp {
         let mut store = Store::new(init.networks.clone());
         store.clock = init.clock;
+        for (name, wait) in &init.drop_notices {
+            let n = store.network_ix(name);
+            store.networks[n].drop_notice = *wait;
+        }
         let layout_path = layout::path();
         let saved = if init.no_layout_file { None } else { Layout::load(&layout_path) };
         let missing = saved.is_none();

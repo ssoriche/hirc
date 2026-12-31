@@ -101,6 +101,7 @@ fn main() {
     }
     let networks: Vec<String> = config.servers.keys().cloned().collect();
     let servers: Vec<(String, Vec<String>)> = config.servers.iter().map(|(name, s)| (name.clone(), s.channels.clone())).collect();
+    let drop_notices = config.servers.iter().filter_map(|(name, s)| Some((name.clone(), std::time::Duration::from_secs(s.drop_notice_after?)))).collect();
     // The design is a monospace grid; without a configured family, use the
     // system's monospace face rather than gpui's proportional default.
     let font_family = config.font.family.clone().or_else(|| Some(DEFAULT_FAMILY.to_owned()));
@@ -139,7 +140,7 @@ fn main() {
     let clock = None;
     // A snapshot run (the same test) never opens a browser.
     let dry_open = no_layout_file;
-    let init = Init { networks, servers, theme, font_family, font_size, banner, hint, commands, events, no_layout_file, clock, dry_open };
+    let init = Init { networks, servers, drop_notices, theme, font_family, font_size, banner, hint, commands, events, no_layout_file, clock, dry_open };
     #[cfg(feature = "snapshot")]
     if let Some(plan) = snap.take_if(|p| p.offscreen) {
         snapshot::run_offscreen(plan, init);
